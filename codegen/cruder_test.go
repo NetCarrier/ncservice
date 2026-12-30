@@ -1,7 +1,11 @@
 package codegen
 
 import (
+	"bytes"
+	"go/format"
+	"strings"
 	"testing"
+	"text/template"
 
 	"github.com/freeconf/yang/parser"
 	"github.com/stretchr/testify/assert"
@@ -205,4 +209,177 @@ func TestEmbedTagsSkipCriteriaAndApiHidden(t *testing.T) {
 	assert.True(t, hidden.IsApiHidden())
 	assert.Equal(t, "-", hidden.JsonTags("read"), "apiHidden must suppress the read JSON tag")
 	assert.Equal(t, "-", hidden.JsonTags("create"), "apiHidden suppresses JSON in every scope, not just read, even though this field is otherwise createable")
+}
+
+func TestClearFlags(t *testing.T) {
+	mstr := `module x {
+		prefix "x";
+
+		extension scopes {
+			argument "value";
+		}
+		extension noClear {
+			description "list is emptied some other way, so it gets no clear flag";
+		}
+		extension clearDescription {
+			argument "description";
+		}
+		extension nullable;
+		extension serializer {
+			argument "name";
+		}
+
+		list account {
+			key id;
+			leaf id {
+				type int32;
+			}
+			leaf name {
+				type string;
+			}
+			leaf nick {
+				description "Short name.";
+				type string;
+				x:nullable;
+			}
+			leaf maxCalls {
+				description "Most calls at once; NULL inherits the tenant's.";
+				type int32;
+				x:nullable;
+				x:clearDescription "Set true on update to inherit the tenant's limit again, leaving maxCalls out.";
+			}
+			leaf ring {
+				type int32;
+				x:nullable;
+				default 60;
+			}
+			leaf required {
+				type string;
+				x:nullable;
+				mandatory true;
+			}
+			leaf pinned {
+				type string;
+				x:nullable;
+				x:noClear;
+			}
+			leaf createOnlyNullable {
+				type string;
+				x:nullable;
+				x:scopes "create,read";
+			}
+			leaf-list authorizedOriginatingIPs {
+				description "List of source IP addresses.";
+				type string;
+				x:serializer "Csv2String";
+				x:clearDescription "Set true on update to remove every authorized IP, leaving authorizedOriginatingIPs out.";
+			}
+			leaf-list codecs {
+				description "Forced codecs";
+				type string;
+			}
+			leaf-list topics {
+				type string;
+				min-elements 1;
+			}
+			leaf-list supervisorIds {
+				type int32;
+				x:noClear;
+			}
+			leaf-list createOnly {
+				type string;
+				x:scopes "create,read";
+			}
+		}
+	}
+	`
+	m, err := parser.LoadModuleFromString(nil, mstr)
+	require.NoError(t, err)
+	c := NewCruder(CrudOptions{Entries: []CrudOptionsEntry{{Table: "account", Ydef: "account"}}})
+	require.NoError(t, c.read(m))
+	fields := make(map[string]crudField)
+	for _, f := range c.Entries[0].fields {
+		fields[f.Def.Ident()] = f
+	}
+
+	for ident, want := range map[string]bool{
+		"id":                       false, // key, and not a list
+		"name":                     false, // not nullable
+		"nick":                     true,
+		"maxCalls":                 true,
+		"ring":                     true,  // reset to its default
+		"required":                 false, // mandatory
+		"pinned":                   false, // x:noClear
+		"createOnlyNullable":       false, // not updateable
+		"authorizedOriginatingIPs": true,
+		"codecs":                   true,
+		"topics":                   false, // min-elements: must keep entries
+		"supervisorIds":            false, // x:noClear
+		"createOnly":               false, // not updateable
+	} {
+		assert.Equal(t, want, fields[ident].IsClearable(), ident)
+	}
+
+	ips := fields["authorizedOriginatingIPs"]
+	assert.Equal(t, "ClearAuthorizedOriginatingIPs", ips.ClearName())
+	assert.Equal(t, "clearAuthorizedOriginatingIPs", ips.ClearJsonName())
+	assert.Equal(t, `clears:"AuthorizedOriginatingIPs"`, ips.ClearTag())
+	assert.Equal(t, "Set true on update to remove every authorized IP, leaving authorizedOriginatingIPs out.", ips.ClearDescription(), "x:clearDescription")
+	assert.Equal(t, ` jsonschema:"List of source IP addresses. On update, leave it out to keep the current list; to remove every entry, send clearAuthorizedOriginatingIPs true instead ([] is refused)."`, ips.JsonSchemaTagFor("update"))
+	assert.Equal(t, ` jsonschema:"List of source IP addresses."`, ips.JsonSchemaTagFor("create"), "only update says how to empty the list")
+	assert.Equal(t, ips.JsonSchemaTagFor("create"), ips.JsonSchemaTag())
+
+	codecs := fields["codecs"]
+	assert.Equal(t, "Set true on update to remove every entry from codecs, leaving codecs out.", codecs.ClearDescription(), "general description")
+	assert.Equal(t, ` jsonschema:"Forced codecs. On update, leave it out to keep the current list; to remove every entry, send clearCodecs true instead ([] is refused)."`, codecs.JsonSchemaTagFor("update"))
+
+	// a nullable leaf on a NOT NULL column gets no flag; a table the database doesn't have
+	// (e.g. a Mongo collection) says nothing
+	c.notNullCols = map[string]bool{"account.Nick": true, "other.MaxCalls": true}
+	assert.False(t, fields["nick"].IsClearable(), "NOT NULL column")
+	assert.True(t, fields["maxCalls"].IsClearable(), "NOT NULL only in another table")
+	c.notNullCols = nil
+
+	nick := fields["nick"]
+	assert.Equal(t, "ClearNick", nick.ClearName())
+	assert.Equal(t, "Set true on update to clear nick, leaving nick out.", nick.ClearDescription(), "general description")
+	assert.Equal(t, ` jsonschema:"Short name. On update, leave it out to keep the current value; to clear it, send clearNick true instead."`, nick.JsonSchemaTagFor("update"))
+	assert.Equal(t, ` jsonschema:"Short name."`, nick.JsonSchemaTagFor("create"))
+	assert.Equal(t, "Set true on update to inherit the tenant's limit again, leaving maxCalls out.", fields["maxCalls"].ClearDescription(), "x:clearDescription")
+
+	ring := fields["ring"]
+	assert.Equal(t, "Set true on update to reset ring to its default, leaving ring out.", ring.ClearDescription())
+	assert.Equal(t, ` jsonschema:"On update, leave it out to keep the current value; to reset it to its default, send clearRing true."`, ring.JsonSchemaTagFor("update"))
+
+	topics := fields["topics"]
+	assert.Equal(t, "", topics.JsonSchemaTagFor("update"), "no clear flag, nothing to add")
+
+	tmpl := template.Must(template.New("t").Parse(`package x
+{{- range .Entries }}
+type {{ .Struct }}Update struct {
+{{- range .Fields "updateable" }}
+	{{ .Name }} {{ .GoTypePtr }} ` + "`" + `json:"{{ .JsonTags "update" }}" gorm:"{{ .GormTags }}"{{ .JsonSchemaTagFor "update" }}` + "`" + `
+{{- if .IsClearable }}
+	{{ .ClearName }} *bool ` + "`" + `json:"{{ .ClearJsonName }},omitempty" gorm:"-" {{ .ClearTag }} binding:"omitempty"{{ .ClearJsonSchemaTag }}` + "`" + `
+{{- end }}
+{{- end }}
+}
+{{- end }}
+`))
+	var out bytes.Buffer
+	require.NoError(t, tmpl.Execute(&out, c))
+	src, err := format.Source(out.Bytes())
+	require.NoError(t, err, "generated code should be valid Go:\n%s", out.String())
+	gen := strings.Join(strings.Fields(string(src)), " ")
+	for _, want := range []string{
+		"ClearAuthorizedOriginatingIPs *bool `json:\"clearAuthorizedOriginatingIPs,omitempty\" gorm:\"-\" clears:\"AuthorizedOriginatingIPs\" binding:\"omitempty\" jsonschema:\"Set true on update to remove every authorized IP, leaving authorizedOriginatingIPs out.\"`",
+		"ClearCodecs *bool `json:\"clearCodecs,omitempty\" gorm:\"-\" clears:\"Codecs\"",
+		"ClearNick *bool `json:\"clearNick,omitempty\" gorm:\"-\" clears:\"Nick\"",
+		"ClearMaxCalls *bool `json:\"clearMaxCalls,omitempty\" gorm:\"-\" clears:\"MaxCalls\"",
+	} {
+		assert.True(t, strings.Contains(gen, want), "missing %q in:\n%s", want, gen)
+	}
+	for _, unwanted := range []string{"ClearTopics", "ClearSupervisorIds", "ClearCreateOnly", "ClearName ", "ClearId", "ClearRequired", "ClearPinned"} {
+		assert.False(t, strings.Contains(gen, unwanted), "unexpected %q in:\n%s", unwanted, gen)
+	}
 }

@@ -1,9 +1,13 @@
 package codegen
 
 import (
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
+	"os"
 	"slices"
 	"strings"
 
@@ -22,6 +26,9 @@ type Cruder struct {
 	Entries []crudItem
 	Index   map[string]crudItem
 	rootDef *meta.Module
+	// notNullCols holds the "table.column" names whose column can't hold NULL, from the
+	// NotNullColumns file. nil means there's no file.
+	notNullCols map[string]bool
 }
 
 func NewCruder(opts CrudOptions) *Cruder {
@@ -36,6 +43,10 @@ type CrudOptions struct {
 	YangModule string
 	Entries    []CrudOptionsEntry
 	SnakeCase  bool
+	// NotNullColumns is the JSON file (see NotNullColumns) listing the columns that can't
+	// hold NULL, so their nullable leaves get no clear flag. Without one, every updateable
+	// x:nullable leaf gets a flag.
+	NotNullColumns string
 }
 
 type CrudOptionsEntry struct {
@@ -53,8 +64,93 @@ type crudItem struct {
 	containers []crudContainer
 }
 
+// NotNullColumns maps each table to its columns that can't hold NULL, as kept in the
+// CrudOptions.NotNullColumns file. A nullable leaf on one of them gets no clear flag (see
+// IsClearable). It's read from the database by WriteNotNullColumns and checked in, so
+// generating code needs no database schema.
+type NotNullColumns map[string][]string
+
+// WriteNotNullColumns reads, for every table in opts, the columns the database says can't
+// hold NULL, and writes them to the opts.NotNullColumns file. A table in more than one
+// schema counts as NOT NULL where any of them says so. A table the database doesn't have
+// (e.g. a Mongo collection) is left out.
+func WriteNotNullColumns(db *sql.DB, opts CrudOptions) error {
+	if opts.NotNullColumns == "" {
+		return errors.New("WriteNotNullColumns: crud options have no notNullColumns file")
+	}
+	var tables []any
+	for _, e := range opts.Entries {
+		tables = append(tables, e.Table)
+	}
+	if len(tables) == 0 {
+		return errors.New("WriteNotNullColumns: crud options have no tables")
+	}
+	rows, err := db.Query(`SELECT DISTINCT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS
+		WHERE IS_NULLABLE = 'NO'
+		AND TABLE_SCHEMA NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')
+		AND TABLE_NAME IN (?`+strings.Repeat(", ?", len(tables)-1)+`)`, tables...)
+	if err != nil {
+		return fmt.Errorf("reading NOT NULL columns: %w", err)
+	}
+	defer rows.Close()
+	cols := make(NotNullColumns)
+	for rows.Next() {
+		var table, col string
+		if err := rows.Scan(&table, &col); err != nil {
+			return fmt.Errorf("reading NOT NULL columns: %w", err)
+		}
+		cols[table] = append(cols[table], col)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("reading NOT NULL columns: %w", err)
+	}
+	if len(cols) == 0 {
+		return errors.New("WriteNotNullColumns: the database has none of the tables; is its schema loaded?")
+	}
+	for _, c := range cols {
+		slices.Sort(c)
+	}
+	data, err := json.MarshalIndent(cols, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(opts.NotNullColumns, append(data, '\n'), 0666)
+}
+
+// readNotNullColumns loads the opts.NotNullColumns file, when there is one.
+func (c *Cruder) readNotNullColumns() error {
+	c.notNullCols = nil
+	if c.Options.NotNullColumns == "" {
+		return nil
+	}
+	data, err := os.ReadFile(c.Options.NotNullColumns)
+	if err != nil {
+		return fmt.Errorf("reading NOT NULL columns: %w (write it with WriteNotNullColumns)", err)
+	}
+	var cols NotNullColumns
+	if err := json.Unmarshal(data, &cols); err != nil {
+		return fmt.Errorf("reading NOT NULL columns from %s: %w", c.Options.NotNullColumns, err)
+	}
+	c.notNullCols = make(map[string]bool)
+	for table, tcols := range cols {
+		for _, col := range tcols {
+			c.notNullCols[table+"."+col] = true
+		}
+	}
+	return nil
+}
+
+// columnNotNull reports whether this column can't hold NULL. A table the
+// NotNullColumns file doesn't list (e.g. a Mongo collection) says nothing.
+func (c *Cruder) columnNotNull(table, col string) bool {
+	return c.notNullCols[table+"."+col]
+}
+
 func (c *Cruder) Run(opts CrudOptions) error {
 	c.Options = opts
+	if err := c.readNotNullColumns(); err != nil {
+		return err
+	}
 	ypath := source.Path(c.Options.YangPath)
 	m, err := parser.LoadModule(ypath, c.Options.YangModule)
 	if err != nil {
@@ -202,14 +298,108 @@ func appendSentance(s string, sentence string) string {
 }
 
 func (f crudField) JsonSchemaTag() string {
+	return f.JsonSchemaTagFor("")
+}
+
+// JsonSchemaTagFor is JsonSchemaTag for a struct of the given type (create, update,
+// search or read). On update, a field with a clear flag says how to clear it.
+func (f crudField) JsonSchemaTagFor(typ string) string {
 	desc := f.Description()
 	if f.isEnum() {
 		desc = appendSentance(desc, "Allowed values: "+strings.Join(f.getEnumValuesAsStrings(), ", "))
+	}
+	if typ == "update" && f.IsClearable() {
+		how := fmt.Sprintf("On update, leave it out to keep the current value; to clear it, send %s true instead.", f.ClearJsonName())
+		if f.DefaultValue() != nil {
+			how = fmt.Sprintf("On update, leave it out to keep the current value; to reset it to its default, send %s true.", f.ClearJsonName())
+		}
+		if f.isList() {
+			how = fmt.Sprintf("On update, leave it out to keep the current list; to remove every entry, send %s true instead ([] is refused).", f.ClearJsonName())
+		}
+		desc = appendSentance(strings.TrimSuffix(desc, "."), how)
 	}
 	if desc != "" {
 		desc = fmt.Sprintf(` jsonschema:"%s"`, desc)
 	}
 	return desc
+}
+
+// IsClearable reports whether an update gets a clear flag for this field: a bool,
+// Clear<Name>, that clears it. Every updateable leaf-list gets one, and so does every
+// updateable x:nullable leaf whose column can hold NULL, so a field is cleared only on
+// purpose: null and a left-out field both keep the current value, and [] on a list is
+// refused. A list that must keep entries (min-elements) gets none, nor does a mandatory
+// leaf, a leaf whose column is NOT NULL (see NotNullColumns), a leaf that
+// isn't a column of its own table, or a field that opts out with x:noClear because it's
+// cleared some other way.
+// The update struct's template adds the flag after the field:
+//
+//	{{- if .IsClearable }}
+//	    {{ .ClearName }} *bool `json:"{{ .ClearJsonName }},omitempty" gorm:"-" {{ .ClearTag }} binding:"omitempty"{{ .ClearJsonSchemaTag }}`
+//	{{- end }}
+//
+// and ncservice.UpdateValues applies it: a list becomes empty, and a leaf goes back to its
+// default, or NULL when it has none.
+func (f crudField) IsClearable() bool {
+	if f.nested || !f.IsUpdateable() || hasExtension(f.Def, "noClear") {
+		return false
+	}
+	switch def := f.Def.(type) {
+	case *meta.LeafList:
+		return def.MinElements() == 0
+	case *meta.Leaf:
+		return f.IsNullable() && !def.Mandatory() && f.isOwnColumn() &&
+			!f.Parent.Parent.columnNotNull(f.Parent.opts.Table, f.Col())
+	}
+	return false
+}
+
+// isOwnColumn reports whether the field is a column of its own table that updates write:
+// not x:dbscope ignore or readonly, nor a column read from another table (x:table).
+func (f crudField) isOwnColumn() bool {
+	switch getExtension(f.Def, "dbscope", "") {
+	case "ignore", "readonly":
+		return false
+	}
+	return f.Col() != "-" && !hasExtension(f.Def, "table")
+}
+
+func (f crudField) isList() bool {
+	_, isLeafList := f.Def.(*meta.LeafList)
+	return isLeafList
+}
+
+// ClearName is the Go name of the field's clear flag.
+func (f crudField) ClearName() string {
+	return "Clear" + f.Name()
+}
+
+// ClearJsonName is the name callers send the field's clear flag as.
+func (f crudField) ClearJsonName() string {
+	return strcase.LowerCamelCase(f.ClearName())
+}
+
+// ClearTag pairs the clear flag with its field for ncservice.UpdateValues.
+func (f crudField) ClearTag() string {
+	return fmt.Sprintf(`%s:"%s"`, ncservice.ClearTag, f.Name())
+}
+
+// ClearDescription describes the field's clear flag: x:clearDescription on the field
+// when it has one, otherwise a general sentence.
+func (f crudField) ClearDescription() string {
+	name := strcase.LowerCamelCase(f.Name())
+	general := fmt.Sprintf("Set true on update to clear %s, leaving %s out.", name, name)
+	if f.DefaultValue() != nil {
+		general = fmt.Sprintf("Set true on update to reset %s to its default, leaving %s out.", name, name)
+	}
+	if f.isList() {
+		general = fmt.Sprintf("Set true on update to remove every entry from %s, leaving %s out.", name, name)
+	}
+	return getExtension(f.Def, "clearDescription", general)
+}
+
+func (f crudField) ClearJsonSchemaTag() string {
+	return fmt.Sprintf(` jsonschema:"%s"`, f.ClearDescription())
 }
 
 func (f crudField) JsonTags(typ string) string {

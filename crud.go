@@ -13,6 +13,9 @@ type Value struct {
 	Col   string
 	Val   any
 	Array bool
+	// Clear, with a nil Val, has SetValues set the field to nil (NULL) rather than skip
+	// it. UpdateValues sets it for a nullable field whose clear flag is true.
+	Clear bool
 }
 
 // IsArray reports whether this value's database column packs multiple values into a
@@ -33,7 +36,12 @@ func ApiValues(h any, f ValueFilter) ([]Value, error) {
 }
 
 // Read all fields in a given struct ready for DB i/o
+//
+// A struct with a clear flag set is refused, because only UpdateValues applies them.
 func Values(h any, f ValueFilter) ([]Value, error) {
+	if err := checkNoClearFlags(h); err != nil {
+		return nil, err
+	}
 	return ReadValues(h,
 		ReadValueOptions{
 			Filter:       f,
@@ -237,7 +245,14 @@ func setValue(to reflect.Value, from Value) error {
 
 	fromVal := reflect.ValueOf(from.Val)
 	if !fromVal.IsValid() {
-
+		if from.Clear {
+			switch to.Kind() {
+			case reflect.Ptr, reflect.Slice, reflect.Map, reflect.Interface:
+				to.Set(reflect.Zero(to.Type()))
+			default:
+				return fmt.Errorf("SetValues: can't clear %s column %s, which isn't nullable", to.Type(), from.Col)
+			}
+		}
 	} else if fromVal.Type().ConvertibleTo(to.Type()) {
 		to.Set(fromVal.Convert(to.Type()))
 	} else if fromVal.Kind() == reflect.Ptr {
